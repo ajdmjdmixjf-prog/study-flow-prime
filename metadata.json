@@ -1,0 +1,6 @@
+{
+  "name": "StudyFlow | منصة المذاكرة",
+  "description": "مساحتك الذكية للمذاكرة: اجمع كتبك ومصادرك، وحوّلها بالذكاء الاصطناعي إلى ملخصات واضحة واختبارات ومراجعات نهائية.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

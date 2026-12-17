@@ -1,0 +1,76 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  :root {
+    --sf-bg: #f4f7fb;
+    --sf-surface: #ffffff;
+    --sf-text: #17243a;
+    --sf-muted: #5b6980;
+    --sf-line: #e3eaf3;
+    --sf-primary: #3563e9;
+    --sf-primary-hover: #2851cc;
+    --sf-soft: #edf2ff;
+    --sf-upload-border: #9db2ed;
+    --font-display: 'Cairo', 'IBM Plex Sans Arabic', system-ui, sans-serif;
+    --font-body: 'Cairo', 'IBM Plex Sans Arabic', system-ui, sans-serif;
+    --font-mono: 'IBM Plex Mono', ui-monospace, SFMono-Regular, monospace;
+  }
+
+  .dark {
+    --sf-bg: #0d1422;
+    --sf-surface: #151f31;
+    --sf-text: #edf3ff;
+    --sf-muted: #a1aec3;
+    --sf-line: #29364b;
+    --sf-primary: #5b84f5;
+    --sf-primary-hover: #4772eb;
+    --sf-soft: #202f4d;
+    --sf-upload-border: #3d568f;
+  }
+
+  html {
+    scroll-behavior: smooth;
+    font-family: var(--font-body);
+  }
+
+  body {
+    background-color: var(--sf-bg);
+    color: var(--sf-text);
+  }
+
+  h1, h2, h3, h4, .font-display {
+    font-family: var(--font-display);
+  }
+
+  .font-mono-tabular {
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .tabular-nums {
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+.sf-card {
+  background-color: var(--sf-surface);
+  border: 1px solid var(--sf-line);
+  border-radius: 18px;
+  box-shadow: 0 12px 35px rgba(20, 40, 80, 0.06);
+}
+
+.dark .sf-card {
+  box-shadow: 0 12px 35px rgba(4, 9, 20, 0.35);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
