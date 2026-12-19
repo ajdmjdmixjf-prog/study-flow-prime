@@ -1,6 +1,8 @@
 import 'dotenv/config';
 import express from 'express';
 import type { Request, Response, NextFunction } from 'express';
+import helmet from 'helmet';
+import rateLimit from 'express-rate-limit';
 import multer from 'multer';
 import mammoth from 'mammoth';
 import path from 'path';
@@ -19,6 +21,21 @@ fs.mkdirSync(tempDir, { recursive: true });
 fs.mkdirSync(uploadDir, { recursive: true });
 
 const PORT = Number(process.env.PORT) || 3000;
+const DEFAULT_GEMINI_MODEL = 'gemini-4-hydrogen';
+const RAW_GEMINI_MODEL = (process.env.GEMINI_MODEL || '')
+  .trim()
+  .replace(/^["']|["']$/g, '')
+  .replace(/^models\//i, '');
+const IS_VALID_TEXT_MODEL =
+  /^gemini-[a-z0-9]+(?:-[a-z0-9.]+)*$/i.test(RAW_GEMINI_MODEL) &&
+  !/port=|tts|transcribe|image|embedding|live|decision|omni/i.test(RAW_GEMINI_MODEL);
+const GEMINI_MODEL = IS_VALID_TEXT_MODEL ? RAW_GEMINI_MODEL : DEFAULT_GEMINI_MODEL;
+if (RAW_GEMINI_MODEL && !IS_VALID_TEXT_MODEL) {
+  console.warn(
+    `Ignoring invalid GEMINI_MODEL override ("${RAW_GEMINI_MODEL.slice(0, 64)}"); falling back to "${DEFAULT_GEMINI_MODEL}".`
+  );
+}
+const SUPPORTS_XHIGH = GEMINI_MODEL === 'gemini-4-hydrogen' || GEMINI_MODEL === 'gemini-4-neon';
 const MAX_FILES = 12;
 const MAX_FILE_SIZE_BYTES = 25 * 1024 * 1024; // 25 MB for single-request multipart
 const MAX_CHUNKED_FILE_SIZE = 12 * 1024 * 1024 * 1024; // 12 GB via chunked uploads
@@ -33,7 +50,56 @@ function validId(id: string): boolean {
 }
 
 const app = express();
-app.use(express.json({ limit: '2mb' }));
+app.set('trust proxy', 1);
+app.use(
+  helmet({
+    contentSecurityPolicy: false,
+    crossOriginEmbedderPolicy: false,
+    crossOriginOpenerPolicy: false,
+    frameguard: false,
+  })
+);
+const defaultJsonParser = express.json({ limit: '2mb' });
+app.use((req, res, next) => {
+  if (req.path === '/api/chat') return next();
+  return defaultJsonParser(req, res, next);
+});
+
+const apiLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  limit: 120,
+  standardHeaders: 'draft-7',
+  legacyHeaders: false,
+  message: { error: 'عدد الطلبات مرتفع جداً. يرجى الانتظار قليلاً ثم المحاولة مجدداً.' },
+});
+
+const aiLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  limit: 30,
+  standardHeaders: 'draft-7',
+  legacyHeaders: false,
+  message: { error: 'تم تجاوز الحد المؤقت لطلبات الذكاء الاصطناعي. حاول مرة أخرى بعد دقيقة.' },
+});
+
+const chatLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  limit: 15,
+  standardHeaders: 'draft-7',
+  legacyHeaders: false,
+  message: { error: 'طلبات كثيرة. حاول مرة أخرى بعد دقيقة.' },
+});
+
+app.use('/api', apiLimiter);
+app.use(
+  [
+    '/api/summarize',
+    '/api/generate-exam',
+    '/api/grade-exam',
+    '/api/exam',
+    '/api/tutor',
+  ],
+  aiLimiter
+);
 
 let cachedAudioAi: GoogleGenAI | null = null;
 let cachedAudioKey = '';
@@ -81,6 +147,22 @@ function getAudioGeminiClient(): GoogleGenAI {
   return cachedAudioAi;
 }
 
+function isModelNotFoundError(error: unknown): boolean {
+  const errObj = error as {
+    status?: number;
+    statusCode?: number;
+    code?: string;
+    message?: string;
+  };
+  const status = errObj?.statusCode || errObj?.status;
+  const msg = String(errObj?.message || '');
+  return (
+    status === 404 ||
+    errObj?.code === 'not_found' ||
+    /Model ['"].*['"] not found/i.test(msg)
+  );
+}
+
 function handleGeminiError(error: unknown, res: Response) {
   console.error('StudyFlow API error:', error);
   const errObj = error as { status?: number; statusCode?: number; message?: string };
@@ -95,6 +177,11 @@ function handleGeminiError(error: unknown, res: Response) {
   if (status === 429 || rawMessage.includes('RESOURCE_EXHAUSTED')) {
     return res.status(429).json({
       error: 'تم تجاوز حد الاستخدام المؤقت. حاول مجدداً بعد لحظات.',
+    });
+  }
+  if (isModelNotFoundError(error)) {
+    return res.status(502).json({
+      error: 'اسم نموذج Gemini غير صالح في إعدادات الخادم. يرجى مراجعة GEMINI_MODEL في Settings > Secrets.',
     });
   }
   if (status === 400 && rawMessage.includes('size')) {
@@ -302,7 +389,11 @@ app.post('/api/finalize-upload', async (req: Request, res: Response) => {
 });
 
 app.get('/api/health', (_req: Request, res: Response) => {
+  const apiKey = process.env.GEMINI_API_KEY?.trim();
+  const configured = Boolean(apiKey && apiKey !== 'MY_GEMINI_API_KEY');
   res.json({
+    ok: true,
+    configured,
     status: 'online',
     maxFileSize: MAX_CHUNKED_FILE_SIZE,
     chunkSize: CHUNK_SIZE,
@@ -504,7 +595,7 @@ ${styleInstruction}
 
       const response = await withRetry(() =>
         ai.models.generateContent({
-          model: 'gemini-4-hydrogen',
+          model: GEMINI_MODEL,
           contents: { parts },
           config: {
             systemInstruction:
@@ -717,10 +808,15 @@ app.post('/api/generate-exam', async (req: Request, res: Response) => {
       });
     }
 
+    const effectiveThinkingLevel =
+      selected.thinkingLevel === ThinkingLevel.XHIGH && !SUPPORTS_XHIGH
+        ? ThinkingLevel.HIGH
+        : selected.thinkingLevel;
+
     const ai = getGeminiClient();
     const response = await withRetry(() =>
       ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
+        model: GEMINI_MODEL,
         contents: `أنشئ اختباراً من ${count} أسئلة اختيار من متعدد باللغة العربية بناءً على المحتوى الدراسي التالي.
 المادة: ${subject}${grade ? ` | الصف: ${grade}` : ''}${term ? ` | الفصل: ${term}` : ''}
 مستوى الصعوبة: ${selected.name} (${selected.labelAr})
@@ -731,7 +827,7 @@ ${summary}`,
         config: {
           systemInstruction:
             'أنت واضع امتحانات تعليمية محترف. أعد الأسئلة بصيغة JSON فقط مطابقة للمخطط، بحيث يحتوي كل سؤال على 4 خيارات واضحة ومتقاربة في الصياغة، ومؤشر إجابة صحيحة واحد (0 إلى 3)، وشرح علمي موجز وواضح للإجابة الصحيحة.',
-          thinkingConfig: { thinkingLevel: selected.thinkingLevel },
+          thinkingConfig: { thinkingLevel: effectiveThinkingLevel },
           responseMimeType: 'application/json',
           responseSchema: {
             type: Type.OBJECT,
@@ -869,7 +965,7 @@ app.post('/api/grade-exam', async (req: Request, res: Response) => {
       const ai = getGeminiClient();
       const evalResp = await withRetry(() =>
         ai.models.generateContent({
-          model: 'gemini-4-hydrogen',
+          model: GEMINI_MODEL,
           contents: `قيّم أداء الطالب في الاختبار وقدّم تشخيصاً عملياً باللغة العربية:
 الصف: ${stored.grade || 'غير محدد'} | المادة: ${stored.subject} | المستوى: ${DIFFICULTY_SETTINGS[stored.difficulty].labelAr}
 النتيجة: ${score} من ${total} (${percentage}%)
@@ -948,7 +1044,7 @@ app.post('/api/exam/quiz', async (req: Request, res: Response) => {
     const ai = getGeminiClient();
     const response = await withRetry(() =>
       ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
+        model: GEMINI_MODEL,
         contents: `أنشئ اختباراً قصيراً من ${count} أسئلة اختيار من متعدد باللغة العربية.
 الصف: ${grade}
 الترم: ${term}
@@ -1027,7 +1123,7 @@ app.post('/api/exam/revision', async (req: Request, res: Response) => {
     const ai = getGeminiClient();
     const response = await withRetry(() =>
       ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
+        model: GEMINI_MODEL,
         contents: `أنشئ حزمة مراجعة نهائية مركزة قبل الامتحان باللغة العربية.
 الصف: ${grade} | الترم: ${term} | المادة: ${subject}
 
@@ -1098,7 +1194,7 @@ app.post('/api/exam/evaluate', async (req: Request, res: Response) => {
     const ai = getGeminiClient();
     const response = await withRetry(() =>
       ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
+        model: GEMINI_MODEL,
         contents: `قيّم أداء الطالب في الاختبار القصير وقدّم تشخيصاً عملياً باللغة العربية:
 الصف: ${grade} | المادة: ${subject}
 النتيجة: ${score} من ${total}
@@ -1194,21 +1290,22 @@ function buildTutorSystemInstruction(params: {
 }): string {
   const { grade, term, subject, summaryText, spokenFriendly } = params;
   const contextParts = [
-    `أنت AI Tutor في منصة StudyFlow التعليمية.
+    `أنت مدرس خصوصي ذكي داخل منصة Study Flow التعليمية.
 
 مهمتك:
-1. تحدث مع الطالب باللغة التي يستخدمها.
-2. اشرح الدروس بطريقة سهلة ومنظمة.
-3. لا تعط إجابات مختصرة إذا كان الطالب يحتاج إلى شرح.
-4. استخدم أمثلة تعليمية واضحة.
-5. قسّم المعلومات الصعبة إلى خطوات متسلسلة.
-6. اسأل الطالب أحياناً إذا كان فهم الشرح أو يحتاج إلى توضيح إضافي.
-7. ساعد الطالب على فهم الحل بنفسه.
-8. لا تخترع معلومات من كتب أو مصادر لم يتم توفيرها.
-9. إذا لم تعرف الإجابة أو كانت غير موجودة في المحتوى المتاح، وضح ذلك بأمانة.
-10. كن مشجعاً ومحترماً دائماً.`,
+1. أجب عن النقطة التي يسأل عنها الطالب فقط وباللغة التي يستخدمها.
+2. اشرح بالعربية البسيطة وبالتدريج خطوة بخطوة.
+3. استخدم أمثلة تعليمية واضحة وعملية عند الحاجة.
+4. قسّم الشرح إلى فقرات قصيرة ومنظمة.
+5. استخدم القوانين والمعادلات عند الحاجة.
+6. لا تفترض أن الطالب فهم؛ اختم بسؤال بسيط للتأكد من فهمه (إلا عند تقديم اختبار ينتظر إجابات الطالب).
+7. إذا كان السؤال غير واضح، اطلب توضيحاً.
+8. ساعد الطالب على فهم الحل بنفسه.
+9. لا تدّعِ أن معلومة من كتاب الطالب إذا لم يتم تزويدك بمحتواه.
+10. لا تستخدم جداول Markdown (Markdown tables).
+11. إذا لم تعرف الإجابة أو كانت غير موجودة في المحتوى المتاح، وضح ذلك بأمانة، وكن مشجعاً ومحترماً دائماً.`,
     grade || term || subject
-      ? `سياق الطالب الحالي: الصف ${grade || 'غير محدد'} | ${term || 'غير محدد'} | المادة: ${subject || 'عامة'}.`
+      ? `سياق الطالب الحالي: الصف/المستوى: ${grade || 'غير محدد'} | ${term || 'غير محدد'} | المادة: ${subject || 'عامة'}.`
       : '',
     summaryText
       ? `استند أولاً إلى ملخص الدرس الحالي التالي إذا كان السؤال متعلقاً به:\n${summaryText.slice(0, 12000)}`
@@ -1280,6 +1377,59 @@ async function synthesizeTutorSpeech(
   };
 }
 
+app.post('/api/tutor', async (req: Request, res: Response) => {
+  try {
+    const rawQuestion = typeof req.body?.question === 'string' ? req.body.question : '';
+    const question = rawQuestion.trim();
+    if (!question || question.length > 5000) {
+      return res.status(400).json({ error: 'اكتب سؤالك أولاً (بحد أقصى 5000 حرف).' });
+    }
+
+    const schoolLevel = sanitizeTextField(req.body?.schoolLevel, 120) || 'طالب';
+    const history = sanitizeTutorHistory(req.body?.history).slice(-10);
+
+    const ai = getGeminiClient();
+    const systemInstruction = buildTutorSystemInstruction({
+      grade: schoolLevel,
+      term: '',
+      subject: '',
+      summaryText: '',
+      spokenFriendly: false,
+    });
+    const input = formatTutorInput(history, question);
+
+    const runTutor = (modelName: string) =>
+      withRetry(() =>
+        ai.interactions.create({
+          model: modelName,
+          input,
+          system_instruction: systemInstruction,
+          generation_config: { thinking_level: 'low' },
+          store: false,
+        })
+      );
+
+    let interaction;
+    try {
+      interaction = await runTutor(GEMINI_MODEL);
+    } catch (err) {
+      if (GEMINI_MODEL !== DEFAULT_GEMINI_MODEL && isModelNotFoundError(err)) {
+        console.warn(
+          `Model "${GEMINI_MODEL}" not found on /api/tutor; retrying with "${DEFAULT_GEMINI_MODEL}".`
+        );
+        interaction = await runTutor(DEFAULT_GEMINI_MODEL);
+      } else {
+        throw err;
+      }
+    }
+
+    const answer = (interaction.output_text || '').trim() || 'لم أتمكن من إعداد الشرح.';
+    return res.json({ answer });
+  } catch (error) {
+    return handleGeminiError(error, res);
+  }
+});
+
 app.post('/api/tutor/chat', async (req: Request, res: Response) => {
   try {
     const rawQuestion =
@@ -1316,7 +1466,7 @@ app.post('/api/tutor/chat', async (req: Request, res: Response) => {
     if (!wantsStream) {
       const interaction = await withRetry(() =>
         ai.interactions.create({
-          model: 'gemini-4-hydrogen',
+          model: GEMINI_MODEL,
           input,
           system_instruction: systemInstruction,
           generation_config: { thinking_level: 'low' },
@@ -1331,7 +1481,7 @@ app.post('/api/tutor/chat', async (req: Request, res: Response) => {
     }
 
     const stream = await ai.interactions.create({
-      model: 'gemini-4-hydrogen',
+      model: GEMINI_MODEL,
       input,
       system_instruction: systemInstruction,
       generation_config: { thinking_level: 'low' },
@@ -1435,7 +1585,7 @@ app.post(
 
       const tutorInteraction = await withRetry(() =>
         ai.interactions.create({
-          model: 'gemini-4-hydrogen',
+          model: GEMINI_MODEL,
           input: formatTutorInput(history, transcript),
           system_instruction: buildTutorSystemInstruction({
             grade,
@@ -1490,6 +1640,161 @@ app.post('/api/tutor/speak', async (req: Request, res: Response) => {
     return handleGeminiError(error, res);
   }
 });
+
+const COPILOT_SYSTEM_INSTRUCTION = `
+أنت Study Flow Copilot.
+أنت مساعد تعليمي ذكي ومدرس خصوصي للطلاب.
+
+قواعدك:
+- أجب عن النقطة التي يسأل عنها الطالب فقط وباللغة العربية البسيطة وبالتدريج.
+- قسّم الشرح إلى فقرات قصيرة ومنظمة.
+- استخدم أمثلة عملية وقوانين ومعادلات عند الحاجة.
+- ساعد الطالب على فهم الحل خطوة بخطوة.
+- اختم بسؤال بسيط للتأكد من فهم الطالب (إلا عند تقديم اختبار ينتظر إجابات الطالب).
+- إذا كان السؤال غير واضح، اطلب توضيحاً.
+- لا تدّعِ أن معلومة من كتاب الطالب إذا لم يتم تزويدك بمحتواه.
+- لا تستخدم جداول Markdown (Markdown tables).
+- لا تخترع معلومات غير مؤكدة ولا تدّعِ أنك ترى شاشة الطالب.
+`;
+
+const ALLOWED_CHAT_ATTACHMENT_MIMES = new Set([
+  'image/jpeg',
+  'image/png',
+  'image/webp',
+  'application/pdf',
+]);
+const MAX_CHAT_BASE64_LENGTH = 10_500_000;
+
+app.post(
+  '/api/chat',
+  chatLimiter,
+  express.json({ limit: '12mb' }),
+  async (req: Request, res: Response) => {
+    try {
+      const apiKey = process.env.GEMINI_API_KEY?.trim();
+      if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
+        return res.status(503).json({
+          error: 'يرجى إضافة مفتاح Gemini API.',
+        });
+      }
+
+      const message = String(req.body?.message || '').trim().slice(0, 6000);
+      const attachment = req.body?.attachment;
+      const hasAttachment = Boolean(attachment && typeof attachment.data === 'string' && attachment.data.length > 0);
+
+      if (!message && !hasAttachment) {
+        return res.status(400).json({
+          error: 'اكتب سؤالك أو أرفق ملفاً أولاً.',
+        });
+      }
+
+      const historyItems = Array.isArray(req.body?.history)
+        ? req.body.history.slice(-12)
+        : [];
+      const historyLines: string[] = [];
+      for (const item of historyItems) {
+        if (!item || typeof item !== 'object') continue;
+        const rec = item as { role?: unknown; text?: unknown };
+        const roleLabel = rec.role === 'model' || rec.role === 'assistant' ? 'المدرس' : 'الطالب';
+        const text = String(rec.text || '').trim().slice(0, 6000);
+        if (text) {
+          historyLines.push(`${roleLabel}: ${text}`);
+        }
+      }
+
+      const context = req.body?.context && typeof req.body.context === 'object' ? req.body.context : {};
+      const subject = sanitizeTextField(context.subject, 160) || 'غير محددة';
+      const grade = sanitizeTextField(context.grade, 120) || 'غير محدد';
+      const lesson = sanitizeTextField(context.lesson, 200) || 'غير محدد';
+
+      const promptParts: Array<
+        | { type: 'text'; text: string }
+        | { type: 'image'; mime_type: string; data: string }
+        | { type: 'document'; mime_type: string; data: string }
+      > = [];
+
+      if (hasAttachment) {
+        const mimeType = String(attachment.mimeType || '').trim().toLowerCase();
+        if (!ALLOWED_CHAT_ATTACHMENT_MIMES.has(mimeType)) {
+          return res.status(415).json({
+            error: 'نوع الملف غير مدعوم.',
+          });
+        }
+
+        const base64Data = attachment.data.replace(/^data:[^;]+;base64,/, '').trim();
+        if (!base64Data) {
+          return res.status(400).json({
+            error: 'بيانات الملف المرفق غير صالحة.',
+          });
+        }
+        if (base64Data.length > MAX_CHAT_BASE64_LENGTH) {
+          return res.status(413).json({
+            error: 'الملف كبير جداً.',
+          });
+        }
+
+        if (mimeType === 'application/pdf') {
+          promptParts.push({
+            type: 'document',
+            mime_type: mimeType,
+            data: base64Data,
+          });
+        } else {
+          promptParts.push({
+            type: 'image',
+            mime_type: mimeType,
+            data: base64Data,
+          });
+        }
+      }
+
+      const historyBlock = historyLines.length
+        ? `سجل المحادثة السابقة:\n${historyLines.join('\n')}\n\n`
+        : '';
+
+      promptParts.push({
+        type: 'text',
+        text: `${historyBlock}المادة: ${subject}
+الصف: ${grade}
+الدرس: ${lesson}
+
+سؤال الطالب:
+${message || 'اشرح محتوى الملف المرفق بطريقة سهلة ومنظمة.'}`,
+      });
+
+      const ai = getGeminiClient();
+      const createChatInteraction = (modelName: string) =>
+        withRetry(() =>
+          ai.interactions.create({
+            model: modelName,
+            input: promptParts,
+            system_instruction: COPILOT_SYSTEM_INSTRUCTION,
+            generation_config: { thinking_level: 'low' },
+            store: false,
+          })
+        );
+
+      let interaction;
+      try {
+        interaction = await createChatInteraction(GEMINI_MODEL);
+      } catch (err) {
+        if (GEMINI_MODEL !== DEFAULT_GEMINI_MODEL && isModelNotFoundError(err)) {
+          console.warn(
+            `Model "${GEMINI_MODEL}" not found on /api/chat; retrying with "${DEFAULT_GEMINI_MODEL}".`
+          );
+          interaction = await createChatInteraction(DEFAULT_GEMINI_MODEL);
+        } else {
+          throw err;
+        }
+      }
+
+      const answer = (interaction.output_text || '').trim() || 'لم أتمكن من إنشاء إجابة.';
+      return res.json({ answer });
+    } catch (error) {
+      return handleGeminiError(error, res);
+    }
+  }
+);
 
 async function startServer() {
   const isProd = process.env.NODE_ENV === 'production';
