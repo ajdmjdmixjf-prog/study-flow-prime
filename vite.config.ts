@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 const projectDir = path.dirname(fileURLToPath(import.meta.url));
 
 export default defineConfig({
-  base: '/study-flow/',
+  base: '/study-flow-prime/',
 
   plugins: [
     react(),
